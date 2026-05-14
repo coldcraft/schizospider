@@ -47,7 +47,7 @@ def _make_settings(
     return Settings(**kwargs)
 
 
-async def _run_crawl(settings: Settings, use_tui: bool) -> None:
+async def _run_crawl(settings: Settings, use_tui: bool, with_orphans: bool = False) -> None:
     settings.ensure_dirs()
     bus = Bus()
     store = Store(
@@ -60,6 +60,27 @@ async def _run_crawl(settings: Settings, use_tui: bool) -> None:
     await store.open()
     await store.set_meta("seed", settings.seed)
     await store.set_meta("run_id", settings.run_id)
+
+    if with_orphans:
+        from schizospider.orphans import discover_orphans, import_orphans_into_store
+
+        try:
+            disc = discover_orphans(
+                settings.run_id, settings.out_root, host_mode=settings.host_mode
+            )
+            if disc.candidates:
+                new = await import_orphans_into_store(store, disc.candidates)
+                click.echo(
+                    f"orphans: imported {new}/{len(disc.candidates)} new URL(s) "
+                    f"from {len(disc.scanned_runs)} sibling run(s) "
+                    f"[{', '.join(disc.by_source.keys())}]"
+                )
+            else:
+                click.echo(
+                    f"orphans: 0 candidates from {len(disc.scanned_runs)} sibling run(s)"
+                )
+        except Exception as e:
+            click.echo(f"orphan discovery failed (non-fatal): {e}", err=True)
 
     crawler = Crawler(settings, store, bus)
     crawler_task: Optional[asyncio.Task] = None
@@ -198,6 +219,84 @@ async def _rescan_html(run_id: str, out: str, strict_host: bool) -> None:
     )
 
 
+async def _catch_orphans_standalone(run_id: str, out: str, strict_host: bool) -> None:
+    """Scan sibling runs for URLs on RUN_ID's seed domain, enqueue any new ones at depth=0.
+
+    Mirrors the shape of `_rescan_html`: analyze + enqueue, then exit. The user
+    resumes the crawl manually to actually fetch the imported URLs.
+    """
+    import sqlite3
+    from schizospider.orphans import discover_orphans, import_orphans_into_store
+
+    out_root = Path(out).resolve()
+    run_dir = out_root / run_id
+    db_path = run_dir / "db.sqlite"
+    if not db_path.exists():
+        click.echo(f"no db at {db_path}", err=True)
+        sys.exit(2)
+
+    host_mode = "strict" if strict_host else "registrable"
+    try:
+        disc = discover_orphans(run_id, out_root, host_mode=host_mode)
+    except (FileNotFoundError, ValueError) as e:
+        click.echo(f"discovery failed: {e}", err=True)
+        sys.exit(2)
+
+    click.echo(f"target seed:  {disc.target_seed}")
+    click.echo(f"scanned:      {len(disc.scanned_runs)} sibling run(s)")
+    if disc.scanned_runs:
+        click.echo(f"              {', '.join(disc.scanned_runs)}")
+    click.echo(f"candidates:   {len(disc.candidates)} new URL(s)")
+    for src in sorted(disc.by_source.keys()):
+        urls = disc.by_source[src]
+        click.echo(f"  from {src}: {len(urls)}")
+        for u in urls[:5]:
+            click.echo(f"    {u}")
+        if len(urls) > 5:
+            click.echo(f"    ...and {len(urls) - 5} more")
+
+    if not disc.candidates:
+        click.echo("nothing to import.")
+        return
+
+    # Pull seed from the target so the store can classify URLs correctly.
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    seed_row = conn.execute("SELECT value FROM meta WHERE key='seed'").fetchone()
+    conn.close()
+    target_seed = seed_row["value"] if seed_row else disc.target_seed
+
+    settings = _make_settings(
+        seed=target_seed,
+        run_id=run_id,
+        out=out,
+        concurrency=4,
+        politeness_ms=250,
+        host_mode=host_mode,
+        respect_robots=False,
+        block_media=True,
+        headless=True,
+    )
+
+    bus = Bus()
+    store = Store(
+        settings.db_path,
+        seed_url=settings.seed,
+        host_mode=settings.host_mode,
+        bus=bus,
+    )
+    await store.open()
+    try:
+        new = await import_orphans_into_store(store, disc.candidates)
+    finally:
+        await store.close()
+
+    click.echo(f"\nenqueued {new} new URL(s) at depth=0")
+    click.echo(
+        f"resume the crawl: schizospider --seed {target_seed} --run-id {run_id}"
+    )
+
+
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
 @click.option("--seed", help="URL to start crawling from.")
 @click.option("--run-id", default=None, help="Run identifier (auto if omitted).")
@@ -251,6 +350,22 @@ async def _rescan_html(run_id: str, out: str, strict_host: bool) -> None:
     "on disk (e.g. after upgrading the extractor) and enqueue any new "
     "discoveries. Then exit — resume the crawl normally to fetch them.",
 )
+@click.option(
+    "--catch-orphans",
+    default=None,
+    metavar="RUN_ID",
+    help="For the given run-id: scan all sibling runs in --out for URLs that "
+    "fall on this run's seed domain but aren't already in its db. Enqueue them "
+    "at depth=0, then exit. Useful when another run discovered orphan pages "
+    "on this domain that aren't reachable from its own homepage.",
+)
+@click.option(
+    "--with-orphans",
+    is_flag=True,
+    default=False,
+    help="Before crawling, run --catch-orphans on this run-id: pull in URLs "
+    "from sibling runs that live on the seed domain, enqueue at depth=0.",
+)
 @click.option("-v", "--verbose", is_flag=True)
 def main(
     seed: Optional[str],
@@ -268,6 +383,8 @@ def main(
     no_default_blocklist: bool,
     report_only: Optional[str],
     rescan_html: Optional[str],
+    catch_orphans: Optional[str],
+    with_orphans: bool,
     verbose: bool,
 ) -> None:
     """schizospider — crawl weird websites, screenshot every page, produce an HTML report."""
@@ -324,6 +441,10 @@ def main(
         asyncio.run(_rescan_html(rescan_html, out, strict_host))
         return
 
+    if catch_orphans:
+        asyncio.run(_catch_orphans_standalone(catch_orphans, out, strict_host))
+        return
+
     if not seed:
         click.echo("error: --seed is required (or use --report-only).", err=True)
         sys.exit(2)
@@ -365,7 +486,7 @@ def main(
 
     exit_code = 0
     try:
-        asyncio.run(_run_crawl(settings, use_tui=not no_tui))
+        asyncio.run(_run_crawl(settings, use_tui=not no_tui, with_orphans=with_orphans))
     except KeyboardInterrupt:
         click.echo("interrupted", err=True)
         exit_code = 130

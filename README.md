@@ -100,7 +100,28 @@ Per-page detail (screenshot, captured DOM via sandboxed iframe, inbound/outbound
 | `--no-tui` | off | headless, prints log lines to stdout |
 | `--headed` | off | show the Chromium window (debugging) |
 | `--report-only ID` | — | skip crawling, just (re)build the report |
+| `--catch-orphans ID` | — | scan sibling runs in `--out` for URLs on this run's seed domain, enqueue any new ones at depth=0, then exit |
+| `--with-orphans` | off | run `--catch-orphans` automatically at the start of a new crawl |
 | `-v` / `--verbose` | off | DEBUG-level logging |
+
+### Catching orphans across runs
+
+Some sites have pages that are only reachable from *other* sites — they have no internal links from their own homepage. If you crawl Site A first and it links to `https://siteB.com/secret`, then later crawl `https://siteB.com/` directly, the seeded crawl of Site B won't find `/secret` because nothing on Site B's homepage points to it.
+
+`--catch-orphans` fixes this by scanning every run under `out/` for URLs that fall on the target run's seed domain, then enqueuing the ones the target hasn't seen — as additional depth=0 seeds. Run it standalone after the fact:
+
+```bash
+schizospider --catch-orphans siteB-run
+schizospider --seed https://siteB.com/ --run-id siteB-run   # resume to fetch
+```
+
+Or use `--with-orphans` at the start of a fresh crawl to fold the discovery in automatically:
+
+```bash
+schizospider --seed https://siteB.com/ --run-id siteB-run --with-orphans
+```
+
+Discovery is read-only against sibling runs (opened with SQLite's `mode=ro` URI) and idempotent — re-running yields zero new candidates once everything's been imported.
 
 ## Architecture
 
