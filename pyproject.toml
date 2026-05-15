@@ -15,6 +15,9 @@ dependencies = [
     "chardet>=5.2,<6.0",
     "click>=8.1,<9.0",
     "Pillow>=10.0,<12.0",
+    # httpx[socks] is used by the --verify-proxies mode for HTTP/HTTPS/SOCKS
+    # proxy testing. The [socks] extra pulls in socksio (~30KB) for SOCKS4/5.
+    "httpx[socks]>=0.27,<1.0",
 ]
 
 [project.optional-dependencies]

@@ -37,5 +37,12 @@ Thumbs.db
 # Logs
 *.log
 
+# Wrangler local state (Cloudflare Worker deploy cache, per-user)
+.wrangler/
+
+# Proxy verification output (per-run artifacts, regenerable)
+shortlist.json
+shortlist*.json
+
 # Generated docs (keep checked-in screenshots, but ignore one-offs)
 docs/screenshots/_local-*

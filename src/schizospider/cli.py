@@ -149,6 +149,96 @@ async def _console_printer(sub) -> None:
             click.echo(str(ev.payload))
 
 
+async def _verify_proxies_mode(
+    *,
+    input_: str,
+    canary_url: str,
+    output_path: str,
+    concurrency: int,
+    max_latency_ms: int,
+) -> None:
+    """Implementation of the ``--verify-proxies`` CLI mode.
+
+    Resolves the input to a proxy list, runs the verification pipeline,
+    and writes a JSON shortlist to ``output_path``. Prints a per-proxy
+    progress line and a final summary.
+    """
+    import json as _json
+    from pathlib import Path as _Path
+
+    from schizospider.proxy import sources as _sources
+    from schizospider.proxy.verify import verify_all
+
+    # --- Load the list ---
+    # Accept any input that mentions advanced.name as a request for the live
+    # fetch: bare hostname ("advanced.name"), full URL
+    # ("https://advanced.name/freeproxy"), or path-only ("advanced.name/freeproxy"),
+    # with or without trailing slash.
+    normalized = input_.strip().lower()
+    if "advanced.name" in normalized and not _Path(input_).exists():
+        click.echo("fetching advanced.name/freeproxy ...")
+        proxies = await _sources.load_advanced_name()
+    else:
+        p = _Path(input_)
+        if not p.exists():
+            click.echo(f"error: input file {input_!r} not found", err=True)
+            sys.exit(2)
+        proxies = _sources.parse_text_file(p)
+
+    if not proxies:
+        click.echo("no proxies parsed from input; nothing to verify.", err=True)
+        sys.exit(1)
+    click.echo(f"loaded: {len(proxies)} proxy candidates")
+    click.echo(f"canary: {canary_url}")
+    click.echo(f"workers: {concurrency}  max latency: {max_latency_ms}ms")
+    click.echo("")
+
+    # --- Verify with a live progress line ---
+    done_state = {"n": 0, "ok": 0}
+
+    def _progress(done: int, total: int, result) -> None:
+        done_state["n"] = done
+        if result.ok:
+            done_state["ok"] += 1
+        # Reprint a single status line.
+        status = "OK " if result.ok else f"✗ {result.failed_at or 'err'}"
+        click.echo(
+            f"[{done:>4}/{total}] {status:<22} {result.proxy.url}"
+            f"{f' ({result.latency_ms}ms)' if result.latency_ms else ''}"
+        )
+
+    results = await verify_all(
+        proxies,
+        canary_url=canary_url,
+        concurrency=concurrency,
+        max_latency_ms=max_latency_ms,
+        progress_cb=_progress,
+    )
+
+    # --- Write output ---
+    from datetime import datetime, timezone
+
+    payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "control_endpoint": canary_url,
+        "input": input_,
+        "totals": {
+            "candidates": len(proxies),
+            "verified_ok": sum(1 for r in results if r.ok),
+        },
+        "proxies": [r.as_json_record() for r in results],
+    }
+    output = Path(output_path).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(_json.dumps(payload, indent=2), encoding="utf-8")
+
+    click.echo("")
+    click.echo(
+        f"verified ok: {payload['totals']['verified_ok']}/{payload['totals']['candidates']}"
+    )
+    click.echo(f"wrote: {output}")
+
+
 async def _rescan_html(run_id: str, out: str, strict_host: bool) -> None:
     """Re-extract links from already-captured pages/<sha>.html and enqueue new ones.
 
@@ -366,6 +456,45 @@ async def _catch_orphans_standalone(run_id: str, out: str, strict_host: bool) ->
     help="Before crawling, run --catch-orphans on this run-id: pull in URLs "
     "from sibling runs that live on the seed domain, enqueue at depth=0.",
 )
+@click.option(
+    "--verify-proxies",
+    "verify_proxies",
+    default=None,
+    metavar="INPUT",
+    help="Skip crawling: verify proxies and emit a JSON shortlist. INPUT may "
+    "be a path to a text file (scheme://host:port per line, or bare host:port), "
+    "or the literal 'advanced.name' to fetch the live list from "
+    "advanced.name/freeproxy. Requires --canary-url.",
+)
+@click.option(
+    "--proxy-output",
+    default="proxies.json",
+    show_default=True,
+    metavar="FILE",
+    help="Where to write the JSON proxy shortlist (use with --verify-proxies).",
+)
+@click.option(
+    "--canary-url",
+    default=None,
+    metavar="URL",
+    help="URL of the schizospider verification control endpoint (Cloudflare "
+    "Worker). Required by --verify-proxies. See "
+    "src/schizospider/proxy/control/README.md for deployment instructions.",
+)
+@click.option(
+    "--verify-concurrency",
+    default=20,
+    show_default=True,
+    type=int,
+    help="Parallel verification workers when running --verify-proxies.",
+)
+@click.option(
+    "--verify-max-latency-ms",
+    default=10_000,
+    show_default=True,
+    type=int,
+    help="Drop proxies whose verification round-trip exceeds this (ms).",
+)
 @click.option("-v", "--verbose", is_flag=True)
 def main(
     seed: Optional[str],
@@ -385,6 +514,11 @@ def main(
     rescan_html: Optional[str],
     catch_orphans: Optional[str],
     with_orphans: bool,
+    verify_proxies: Optional[str],
+    proxy_output: str,
+    canary_url: Optional[str],
+    verify_concurrency: int,
+    verify_max_latency_ms: int,
     verbose: bool,
 ) -> None:
     """schizospider — crawl weird websites, screenshot every page, produce an HTML report."""
@@ -443,6 +577,25 @@ def main(
 
     if catch_orphans:
         asyncio.run(_catch_orphans_standalone(catch_orphans, out, strict_host))
+        return
+
+    if verify_proxies:
+        if not canary_url:
+            click.echo(
+                "error: --canary-url is required with --verify-proxies. See "
+                "src/schizospider/proxy/control/README.md for how to deploy one.",
+                err=True,
+            )
+            sys.exit(2)
+        asyncio.run(
+            _verify_proxies_mode(
+                input_=verify_proxies,
+                canary_url=canary_url,
+                output_path=proxy_output,
+                concurrency=verify_concurrency,
+                max_latency_ms=verify_max_latency_ms,
+            )
+        )
         return
 
     if not seed:

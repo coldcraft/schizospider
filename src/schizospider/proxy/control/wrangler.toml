@@ -1,0 +1,17 @@
+# Cloudflare Workers config for the schizospider verification control endpoint.
+#
+# Deployment is a one-time setup. After installing wrangler (`npm i -g wrangler`)
+# and authenticating once (`wrangler login`), run `wrangler deploy` from this
+# directory. The endpoint will be live at:
+#   https://<name>.<your-account>.workers.dev
+#
+# The default `name` below is just a sensible suggestion — feel free to change
+# it. Cloudflare's free Workers plan covers far more requests than schizospider
+# verification will ever generate.
+
+name = "schizospider-canary"
+main = "index.js"
+compatibility_date = "2024-09-23"
+
+# No KV, R2, D1, secrets, or environment variables needed. This Worker is pure
+# and stateless; the canary body is hardcoded in index.js.
