@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import defaultdict, deque
+from collections import deque
 from typing import Optional
 
 from schizospider.config import Settings
@@ -14,6 +14,7 @@ from schizospider.store import (
     Store,
     sha16,
 )
+from schizospider.throttle import HostThrottle
 from schizospider.urls import host_of, same_site
 
 log = logging.getLogger("schizospider.crawler")
@@ -33,10 +34,15 @@ class Crawler:
         self.stopping = asyncio.Event()
         self.paused = asyncio.Event()
         self.paused.set()  # initially "not paused" — set means proceed
-        # Per-host last-fetch timestamps (sec). Enforces politeness without
-        # holding a lock that blocks other workers on the same host.
-        self._last_fetch_at: dict[str, float] = defaultdict(float)
-        self._host_pace_lock = asyncio.Lock()
+        # Per-host adaptive pacing. politeness_ms is the floor; the throttler
+        # raises the effective per-host delay up to max_pace_ms in response to
+        # 429/503 or slow responses, and honors Retry-After.
+        self.throttle = HostThrottle(
+            min_delay_s=max(0.0, settings.politeness_ms / 1000.0),
+            max_delay_s=max(
+                settings.politeness_ms / 1000.0, settings.max_pace_ms / 1000.0
+            ),
+        )
         self._idle_workers = 0
         self._worker_count = 0
         # Rolling window of recent fetch times (ms) for p50/p95 in the TUI.
@@ -137,7 +143,7 @@ class Crawler:
 
     async def _process(self, worker_id: int, ctx, row: PageRow) -> None:
         host = host_of(row.url_canonical)
-        await self._wait_for_host_pace(host)
+        await self.throttle.wait_turn(host)
         start = time.time()
         self._worker_urls[worker_id] = row.url_canonical
         self._worker_started_at[worker_id] = start
@@ -148,6 +154,8 @@ class Crawler:
                     timeout=PAGE_HARD_TIMEOUT_S,
                 )
             except asyncio.TimeoutError:
+                elapsed_ms = int((time.time() - start) * 1000)
+                self.throttle.record(host, status=None, latency_ms=elapsed_ms)
                 await self.store.fail(
                     row.id, f"timeout: page exceeded {PAGE_HARD_TIMEOUT_S}s hard ceiling"
                 )
@@ -156,12 +164,27 @@ class Crawler:
                 )
                 return
             except Exception as e:
+                elapsed_ms = int((time.time() - start) * 1000)
+                self.throttle.record(host, status=None, latency_ms=elapsed_ms)
                 await self.store.fail(row.id, f"unexpected: {type(e).__name__}: {e}")
                 self.bus.publish("log", f"ERR {row.url_canonical}: {e}")
                 return
 
             elapsed_ms = int((time.time() - start) * 1000)
             self._fetch_times_ms.append(elapsed_ms)
+
+            # Feed the throttler regardless of error vs. success, so it learns
+            # this host's behavior on every signal it gives us.
+            retry_after = None
+            if result.headers:
+                # Playwright lowercases response header names.
+                retry_after = result.headers.get("retry-after")
+            self.throttle.record(
+                host,
+                status=result.http_status,
+                latency_ms=elapsed_ms,
+                retry_after=retry_after,
+            )
 
             if result.error:
                 await self.store.fail(row.id, result.error)
@@ -189,32 +212,25 @@ class Crawler:
             else:
                 await self.store.record_links_only(row.id, result.outlinks)
 
+            # Surface throttle action in the log so the user can see we're
+            # backing off (or hard-paused).
+            throttle_note = ""
+            if result.http_status in (429, 503):
+                delay = self.throttle.delay_for(host)
+                blocked = self.throttle.blocked_for(host)
+                if blocked > 0:
+                    throttle_note = f" [throttle: host blocked {blocked:.0f}s]"
+                else:
+                    throttle_note = f" [throttle: host delay={delay:.1f}s]"
+
             self.bus.publish(
                 "log",
                 f"GOT {row.url_canonical} -> {result.http_status} "
-                f"({elapsed_ms}ms, {len(result.outlinks)} links)",
+                f"({elapsed_ms}ms, {len(result.outlinks)} links){throttle_note}",
             )
         finally:
             self._worker_urls.pop(worker_id, None)
             self._worker_started_at.pop(worker_id, None)
-
-    async def _wait_for_host_pace(self, host: str) -> None:
-        """Enforce minimum gap between consecutive starts for the same host.
-
-        Uses a brief shared lock just to read/update the timestamp map —
-        we do NOT hold a lock during the actual fetch, so other workers
-        can fetch other hosts (or the same host once the gap elapses).
-        """
-        if self.settings.politeness_ms <= 0:
-            return
-        gap = self.settings.politeness_ms / 1000.0
-        async with self._host_pace_lock:
-            now = time.time()
-            earliest = self._last_fetch_at[host] + gap
-            wait = max(0.0, earliest - now)
-            self._last_fetch_at[host] = max(now, earliest)
-        if wait > 0:
-            await asyncio.sleep(wait)
 
     async def _write_screenshot(self, row: PageRow, result) -> Optional[str]:
         if not result.screenshot_bytes:

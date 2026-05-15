@@ -35,7 +35,12 @@ class Settings:
     run_id: str
     out_root: Path
     concurrency: int = 4
+    # Floor for per-host gap between request starts. The adaptive throttler
+    # (see schizospider.throttle) treats this as a minimum and may raise the
+    # effective delay up to `max_pace_ms` in response to 429/503 or slow
+    # responses. Set max_pace_ms == politeness_ms to disable adaptation.
     politeness_ms: int = 250
+    max_pace_ms: int = 30_000
     nav_timeout_ms: int = 25_000
     host_mode: str = "registrable"   # "registrable" | "strict"
     respect_robots: bool = False
