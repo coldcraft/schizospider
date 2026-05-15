@@ -122,6 +122,44 @@ def test_crawler_proxy_mode_select_returns_none_when_all_banished():
     assert ctx is None
 
 
+def test_crawler_proxy_mode_select_excludes_tried_proxies():
+    """The exclude set lets the retry loop avoid re-picking a flaky proxy."""
+    proxies = (
+        ProxyConfig(scheme="http", host="a.example", port=80),
+        ProxyConfig(scheme="http", host="b.example", port=80),
+        ProxyConfig(scheme="http", host="c.example", port=80),
+    )
+    c = _make_crawler(proxies=proxies)
+    c._proxy_ctxs = {p.id: f"ctx-{p.host}" for p in proxies}
+    # First call: any of the three is fair game.
+    pid1, _ = c._select_proxy_and_ctx("any.example", worker_id=0)
+    # Second call: exclude the first one, must pick a different one.
+    pid2, _ = c._select_proxy_and_ctx(
+        "any.example", worker_id=0, exclude={pid1}
+    )
+    assert pid2 != pid1
+    # Third call: exclude both, must pick the remaining one.
+    pid3, _ = c._select_proxy_and_ctx(
+        "any.example", worker_id=0, exclude={pid1, pid2}
+    )
+    assert pid3 not in {pid1, pid2}
+
+
+def test_crawler_proxy_mode_select_returns_none_when_all_excluded():
+    proxies = (
+        ProxyConfig(scheme="http", host="a.example", port=80),
+        ProxyConfig(scheme="http", host="b.example", port=80),
+    )
+    c = _make_crawler(proxies=proxies)
+    c._proxy_ctxs = {p.id: f"ctx-{p.host}" for p in proxies}
+    excluded = {p.id for p in proxies}
+    pid, ctx = c._select_proxy_and_ctx(
+        "any.example", worker_id=0, exclude=excluded
+    )
+    assert pid is None
+    assert ctx is None
+
+
 def test_crawler_proxy_mode_select_skips_banished():
     """Banished proxies are filtered out before throttle picks the soonest."""
     proxies = (

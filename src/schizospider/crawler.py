@@ -184,7 +184,11 @@ class Crawler:
         log.debug("worker %d done", worker_id)
 
     def _select_proxy_and_ctx(
-        self, host: str, worker_id: int
+        self,
+        host: str,
+        worker_id: int,
+        *,
+        exclude: Optional[set[str]] = None,
     ) -> tuple[Optional[str], Optional[object]]:
         """Pick the (proxy_id, BrowserContext) for the next fetch.
 
@@ -193,13 +197,18 @@ class Crawler:
 
         Proxy mode: filters the proxy pool through ProxyHealth (drops banished
         proxies), then asks HostThrottle to pick the proxy whose
-        ``(host, proxy)`` bucket is most-ready. Returns ``(None, None)`` if
-        every proxy has been banished — caller treats that as a stop signal.
+        ``(host, proxy)`` bucket is most-ready. ``exclude`` skips proxies
+        already tried for the current URL on this attempt — used by the
+        retry-on-failure loop in ``_process`` so we don't immediately pick
+        the same flaky proxy twice. Returns ``(None, None)`` if no eligible
+        proxy remains.
         """
         if not self._is_proxy_mode:
             return DIRECT_PROXY_ID, self._worker_ctxs[worker_id]
         assert self.proxy_health is not None
         available = self.proxy_health.available(self._all_proxy_ids)
+        if exclude:
+            available = [pid for pid in available if pid not in exclude]
         if not available:
             return None, None
         proxy_id = self.throttle.soonest_proxy_for(host, available)
@@ -230,140 +239,217 @@ class Crawler:
         return False
 
     async def _process(self, worker_id: int, row: PageRow) -> None:
+        """Process one URL.
+
+        Direct mode: try once, succeed or fail.
+
+        Proxy mode: try up to ``proxy_max_attempts_per_url`` times with a
+        different proxy each attempt. Retry only when the failure is the
+        proxy's fault (network error or proxy-specific HTTP status). On a
+        target-site failure (404, 500, navigation timeout) we don't retry —
+        a different proxy won't change the target's behavior.
+        """
         host = host_of(row.url_canonical)
-        proxy_id, ctx = self._select_proxy_and_ctx(host, worker_id)
-        if proxy_id is None or ctx is None:
-            # Proxy mode with all proxies banished — fail the URL and stop.
-            await self.store.fail(
-                row.id, "no live proxies remaining (all banished)"
-            )
-            self.bus.publish(
-                "log",
-                f"ERR {row.url_canonical}: no live proxies remaining; stopping",
-            )
-            self.stop()
-            return
-
-        await self.throttle.wait_turn(host, proxy_id)
-        start = time.time()
+        max_attempts = (
+            self.settings.proxy_max_attempts_per_url if self._is_proxy_mode else 1
+        )
+        tried_proxies: set[str] = set()
+        last_reason: Optional[str] = None
         self._worker_urls[worker_id] = row.url_canonical
-        self._worker_started_at[worker_id] = start
+
         try:
-            try:
-                result = await asyncio.wait_for(
-                    fetch(ctx, row.url_canonical, self.settings),
-                    timeout=PAGE_HARD_TIMEOUT_S,
+            for attempt in range(1, max_attempts + 1):
+                proxy_id, ctx = self._select_proxy_and_ctx(
+                    host, worker_id, exclude=tried_proxies
                 )
-            except asyncio.TimeoutError:
-                elapsed_ms = int((time.time() - start) * 1000)
-                self.throttle.record(
-                    host, proxy_id=proxy_id, status=None, latency_ms=elapsed_ms
-                )
-                if self.proxy_health is not None:
-                    self.proxy_health.record_failure(
-                        proxy_id, status=None,
-                        reason=f"hard-timeout {PAGE_HARD_TIMEOUT_S}s",
+                if proxy_id is None or ctx is None:
+                    # Two distinct cases collapse here:
+                    #  - Proxy mode, ran out of un-tried alive proxies for
+                    #    this URL: fail this URL but keep crawling.
+                    #  - Proxy mode, every proxy banished globally:
+                    #    fail this URL AND stop the whole crawl.
+                    reason = (
+                        f"exhausted alive proxies after {attempt-1} attempts"
+                        + (f"; last: {last_reason}" if last_reason else "")
                     )
-                await self.store.fail(
-                    row.id, f"timeout: page exceeded {PAGE_HARD_TIMEOUT_S}s hard ceiling"
-                )
-                self.bus.publish(
-                    "log", f"TMO {row.url_canonical} ({PAGE_HARD_TIMEOUT_S}s ceiling)"
-                )
-                return
-            except Exception as e:
-                elapsed_ms = int((time.time() - start) * 1000)
-                self.throttle.record(
-                    host, proxy_id=proxy_id, status=None, latency_ms=elapsed_ms
-                )
-                if self.proxy_health is not None:
-                    self.proxy_health.record_failure(
-                        proxy_id, status=None,
-                        reason=f"{type(e).__name__}: {e}",
+                    await self.store.fail(row.id, reason)
+                    self.bus.publish(
+                        "log", f"ERR {row.url_canonical}: {reason}"
                     )
-                await self.store.fail(row.id, f"unexpected: {type(e).__name__}: {e}")
-                self.bus.publish("log", f"ERR {row.url_canonical}: {e}")
-                return
+                    if self.proxy_health is not None and not self.proxy_health.available(
+                        self._all_proxy_ids
+                    ):
+                        self.bus.publish(
+                            "log", "stopping: no live proxies remaining"
+                        )
+                        self.stop()
+                    return
+                tried_proxies.add(proxy_id)
 
-            elapsed_ms = int((time.time() - start) * 1000)
-            self._fetch_times_ms.append(elapsed_ms)
-
-            # Feed the throttler regardless of error vs. success, so it learns
-            # this (host, proxy)'s behavior on every signal it gives us.
-            retry_after = None
-            if result.headers:
-                # Playwright lowercases response header names.
-                retry_after = result.headers.get("retry-after")
-            self.throttle.record(
-                host,
-                proxy_id=proxy_id,
-                status=result.http_status,
-                latency_ms=elapsed_ms,
-                retry_after=retry_after,
-            )
-
-            # Feed ProxyHealth only when running in proxy mode. We
-            # classify carefully so target-site failures don't punish a
-            # proxy that did its job.
-            if self.proxy_health is not None:
-                if self._proxy_at_fault(
-                    result.http_status, had_exception=False, error=result.error
-                ):
-                    self.proxy_health.record_failure(
-                        proxy_id,
-                        status=result.http_status,
-                        reason=result.error,
-                    )
-                else:
-                    self.proxy_health.record_success(
-                        proxy_id, status=result.http_status
-                    )
-
-            if result.error:
-                await self.store.fail(row.id, result.error)
-                self.bus.publish(
-                    "log", f"ERR {row.url_canonical} ({elapsed_ms}ms): {result.error}"
+                outcome = await self._attempt_fetch(
+                    worker_id, ctx, proxy_id, host, row
                 )
-                return
+                if outcome["success"]:
+                    return  # handled inside helper (store.complete + log)
 
-            screenshot_rel = await self._write_screenshot(row, result)
-            html_rel = await self._write_html(row, result)
+                last_reason = outcome.get("reason")
+                if not outcome.get("retry"):
+                    # Target-site failure — don't burn other proxies on it.
+                    await self.store.fail(row.id, last_reason or "unknown")
+                    self.bus.publish(
+                        "log",
+                        f"ERR {row.url_canonical}: {last_reason}",
+                    )
+                    return
+                # else: retry loop continues with a different proxy.
 
-            await self.store.complete(
-                row.id, result, screenshot_rel=screenshot_rel, html_rel=html_rel
-            )
-
-            on_domain = same_site(
-                result.final_url or row.url_canonical,
-                self.settings.seed,
-                self.settings.host_mode,
-            )
-            if on_domain:
-                await self.store.enqueue_many(
-                    result.outlinks, depth=row.depth + 1, src_id=row.id
-                )
-            else:
-                await self.store.record_links_only(row.id, result.outlinks)
-
-            # Surface throttle action and routing in the log.
-            throttle_note = ""
-            if result.http_status in (429, 503):
-                delay = self.throttle.delay_for(host, proxy_id=proxy_id)
-                blocked = self.throttle.blocked_for(host, proxy_id=proxy_id)
-                if blocked > 0:
-                    throttle_note = f" [throttle: bucket blocked {blocked:.0f}s]"
-                else:
-                    throttle_note = f" [throttle: bucket delay={delay:.1f}s]"
-            via = "" if proxy_id == DIRECT_PROXY_ID else f" via {proxy_id}"
-
-            self.bus.publish(
-                "log",
-                f"GOT {row.url_canonical} -> {result.http_status} "
-                f"({elapsed_ms}ms, {len(result.outlinks)} links){via}{throttle_note}",
-            )
+            # All attempts exhausted, last attempt was proxy-fault.
+            reason = f"exhausted {max_attempts} proxy attempts; last: {last_reason}"
+            await self.store.fail(row.id, reason)
+            self.bus.publish("log", f"ERR {row.url_canonical}: {reason}")
         finally:
             self._worker_urls.pop(worker_id, None)
             self._worker_started_at.pop(worker_id, None)
+
+    async def _attempt_fetch(
+        self,
+        worker_id: int,
+        ctx,
+        proxy_id: str,
+        host: str,
+        row: PageRow,
+    ) -> dict:
+        """Run one fetch attempt. Returns a dict:
+
+            {"success": bool, "retry": bool, "reason": Optional[str]}
+
+        On success, the result has already been written to the store and a
+        GOT line logged — the caller just returns. On non-retryable failure
+        (target-site issue), the caller is expected to log ERR and store.fail.
+        On retryable failure (proxy fault), the caller picks another proxy
+        and re-invokes us.
+        """
+        await self.throttle.wait_turn(host, proxy_id)
+        start = time.time()
+        self._worker_started_at[worker_id] = start
+
+        try:
+            result = await asyncio.wait_for(
+                fetch(ctx, row.url_canonical, self.settings),
+                timeout=PAGE_HARD_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            elapsed_ms = int((time.time() - start) * 1000)
+            self.throttle.record(
+                host, proxy_id=proxy_id, status=None, latency_ms=elapsed_ms
+            )
+            if self.proxy_health is not None:
+                self.proxy_health.record_failure(
+                    proxy_id, status=None,
+                    reason=f"hard-timeout {PAGE_HARD_TIMEOUT_S}s",
+                )
+            self.bus.publish(
+                "log",
+                f"TMO {row.url_canonical} via {proxy_id} ({PAGE_HARD_TIMEOUT_S}s ceiling)",
+            )
+            return {
+                "success": False, "retry": True,
+                "reason": f"hard-timeout via {proxy_id}",
+            }
+        except Exception as e:
+            elapsed_ms = int((time.time() - start) * 1000)
+            self.throttle.record(
+                host, proxy_id=proxy_id, status=None, latency_ms=elapsed_ms
+            )
+            if self.proxy_health is not None:
+                self.proxy_health.record_failure(
+                    proxy_id, status=None, reason=f"{type(e).__name__}: {e}",
+                )
+            self.bus.publish(
+                "log", f"ERR {row.url_canonical} via {proxy_id}: {e}"
+            )
+            return {
+                "success": False, "retry": True,
+                "reason": f"exception via {proxy_id}: {type(e).__name__}: {e}",
+            }
+
+        elapsed_ms = int((time.time() - start) * 1000)
+        self._fetch_times_ms.append(elapsed_ms)
+
+        retry_after = None
+        if result.headers:
+            # Playwright lowercases response header names.
+            retry_after = result.headers.get("retry-after")
+        self.throttle.record(
+            host, proxy_id=proxy_id,
+            status=result.http_status, latency_ms=elapsed_ms,
+            retry_after=retry_after,
+        )
+
+        if self.proxy_health is not None:
+            if self._proxy_at_fault(
+                result.http_status, had_exception=False, error=result.error
+            ):
+                self.proxy_health.record_failure(
+                    proxy_id,
+                    status=result.http_status, reason=result.error,
+                )
+                self.bus.publish(
+                    "log",
+                    f"PFAULT {row.url_canonical} via {proxy_id}: "
+                    f"status={result.http_status} error={result.error}",
+                )
+                return {
+                    "success": False, "retry": True,
+                    "reason": f"proxy fault via {proxy_id}: status={result.http_status}",
+                }
+            else:
+                self.proxy_health.record_success(
+                    proxy_id, status=result.http_status
+                )
+
+        if result.error:
+            # Target-site failure (proxy did its job). Don't retry — same
+            # target will fail again through any other proxy.
+            return {
+                "success": False, "retry": False,
+                "reason": f"{result.error} ({elapsed_ms}ms)",
+            }
+
+        # Success.
+        screenshot_rel = await self._write_screenshot(row, result)
+        html_rel = await self._write_html(row, result)
+        await self.store.complete(
+            row.id, result, screenshot_rel=screenshot_rel, html_rel=html_rel
+        )
+
+        on_domain = same_site(
+            result.final_url or row.url_canonical,
+            self.settings.seed, self.settings.host_mode,
+        )
+        if on_domain:
+            await self.store.enqueue_many(
+                result.outlinks, depth=row.depth + 1, src_id=row.id
+            )
+        else:
+            await self.store.record_links_only(row.id, result.outlinks)
+
+        throttle_note = ""
+        if result.http_status in (429, 503):
+            delay = self.throttle.delay_for(host, proxy_id=proxy_id)
+            blocked = self.throttle.blocked_for(host, proxy_id=proxy_id)
+            if blocked > 0:
+                throttle_note = f" [throttle: bucket blocked {blocked:.0f}s]"
+            else:
+                throttle_note = f" [throttle: bucket delay={delay:.1f}s]"
+        via = "" if proxy_id == DIRECT_PROXY_ID else f" via {proxy_id}"
+
+        self.bus.publish(
+            "log",
+            f"GOT {row.url_canonical} -> {result.http_status} "
+            f"({elapsed_ms}ms, {len(result.outlinks)} links){via}{throttle_note}",
+        )
+        return {"success": True, "retry": False, "reason": None}
 
     async def _write_screenshot(self, row: PageRow, result) -> Optional[str]:
         if not result.screenshot_bytes:

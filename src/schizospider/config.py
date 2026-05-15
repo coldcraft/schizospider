@@ -67,6 +67,10 @@ class Settings:
     # Banish a proxy after this many consecutive failures across any hosts.
     # Set to a large number to disable per-proxy banishment.
     proxy_banish_threshold: int = 5
+    # In proxy mode, when a fetch fails due to the proxy (network error or
+    # proxy-specific HTTP status), try the same URL again through a different
+    # proxy up to this many times total. Has no effect in direct mode.
+    proxy_max_attempts_per_url: int = 3
 
     def is_host_blocked(self, host: str) -> bool:
         """Return True if `host` is on the blocklist (exact or subdomain match)."""
