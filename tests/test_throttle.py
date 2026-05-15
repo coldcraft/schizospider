@@ -179,11 +179,17 @@ def test_record_none_status_treated_as_error():
 
 
 def test_snapshot_shape():
+    from schizospider.throttle import DIRECT_PROXY_ID
+
     t = _t()
     t.record("a.example", status=200, latency_ms=100)
     t.record("b.example", status=429, latency_ms=100, retry_after="5")
     snap = t.snapshot()
-    assert set(snap.keys()) == {"a.example", "b.example"}
+    # Default proxy_id is DIRECT_PROXY_ID; keys are (host, proxy_id) tuples.
+    assert set(snap.keys()) == {
+        ("a.example", DIRECT_PROXY_ID),
+        ("b.example", DIRECT_PROXY_ID),
+    }
     for v in snap.values():
         assert "delay_s" in v and "blocked_for_s" in v and "samples" in v
 
@@ -261,3 +267,113 @@ def test_init_rejects_nonpositive_target():
         HostThrottle(min_delay_s=0.1, max_delay_s=10.0, target_concurrency=0)
     with pytest.raises(ValueError):
         HostThrottle(min_delay_s=0.1, max_delay_s=10.0, target_concurrency=-1.0)
+
+
+# ============================================================================
+# Proxy-aware keying: state per (host, proxy_id) bucket.
+# ============================================================================
+
+from schizospider.throttle import DIRECT_PROXY_ID  # noqa: E402
+
+
+def test_record_per_proxy_buckets_are_independent():
+    """Two proxies for the same host must have independent throttle state."""
+    t = _t(min_delay=0.1, max_delay=30.0)
+    # Hammer proxy A; leave proxy B untouched.
+    for _ in range(20):
+        t.record("h.example", proxy_id="proxyA", status=200, latency_ms=4000)
+    assert t.delay_for("h.example", proxy_id="proxyA") > 1.0
+    assert t.delay_for("h.example", proxy_id="proxyB") == pytest.approx(0.1)
+
+
+def test_record_429_on_one_proxy_does_not_block_others():
+    """A Retry-After on proxy A must not block proxy B for the same host."""
+    t = _t(min_delay=0.1, max_delay=30.0)
+    t.record(
+        "h.example",
+        proxy_id="proxyA",
+        status=429,
+        latency_ms=100,
+        retry_after="60",
+    )
+    # proxyA is blocked.
+    assert t.blocked_for("h.example", proxy_id="proxyA") > 50
+    # proxyB is unaffected — still 0 wait.
+    assert t.blocked_for("h.example", proxy_id="proxyB") == 0.0
+
+
+def test_direct_and_proxied_state_are_distinct():
+    """DIRECT_PROXY_ID is just another bucket; it doesn't bleed into proxies."""
+    t = _t(min_delay=0.1)
+    # Hammer direct (no proxy_id arg).
+    for _ in range(20):
+        t.record("h.example", status=200, latency_ms=4000)
+    high = t.delay_for("h.example")  # direct
+    fresh = t.delay_for("h.example", proxy_id="some-proxy")
+    assert high > 1.0
+    assert fresh == pytest.approx(0.1)
+
+
+def test_default_proxy_id_is_direct():
+    """Existing single-arg call sites continue to work via DIRECT_PROXY_ID."""
+    t = _t(min_delay=0.5)
+    t.record("h.example", status=200, latency_ms=100)
+    # Same state visible whether you ask without proxy_id or with the sentinel.
+    assert t.delay_for("h.example") == t.delay_for(
+        "h.example", proxy_id=DIRECT_PROXY_ID
+    )
+
+
+async def test_wait_turn_different_proxies_do_not_block_each_other():
+    """Two proxies for the same host can fire simultaneously after their primes."""
+    t = _t(min_delay=1.0)  # big delay so blocking would be obvious
+    await t.wait_turn("h.example", proxy_id="A")
+    start = time.monotonic()
+    # B has never been used → immediate.
+    await asyncio.wait_for(
+        t.wait_turn("h.example", proxy_id="B"), timeout=1.0
+    )
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.2
+
+
+def test_soonest_proxy_for_empty_list_returns_none():
+    t = _t()
+    assert t.soonest_proxy_for("h.example", []) is None
+
+
+def test_soonest_proxy_for_prefers_fresh_proxy():
+    """An untouched (host, proxy) bucket beats any used one."""
+    t = _t(min_delay=0.1)
+    # Burn down proxyA — give it a real delay.
+    for _ in range(10):
+        t.record("h.example", proxy_id="proxyA", status=200, latency_ms=4000)
+    # Fresh proxyB hasn't been touched at all for this host.
+    pick = t.soonest_proxy_for("h.example", ["proxyA", "proxyB"])
+    assert pick == "proxyB"
+
+
+def test_soonest_proxy_for_picks_least_blocked_when_all_used():
+    """With both proxies in active use, pick the one whose next slot is earlier."""
+    t = _t(min_delay=0.1, max_delay=30.0)
+    # proxyA hit with a Retry-After (long block).
+    t.record(
+        "h.example", proxy_id="proxyA",
+        status=429, latency_ms=100, retry_after="120",
+    )
+    # proxyB has a fast clean response (small per-host delay).
+    t.record("h.example", proxy_id="proxyB", status=200, latency_ms=100)
+    # B should win — A is hard-blocked for ~120s, B is just gap-delayed.
+    pick = t.soonest_proxy_for("h.example", ["proxyA", "proxyB"])
+    assert pick == "proxyB"
+
+
+def test_soonest_proxy_for_returns_only_member_of_singleton_list():
+    t = _t()
+    t.record(
+        "h.example", proxy_id="only",
+        status=429, latency_ms=100, retry_after="60",
+    )
+    # Even though "only" is heavily blocked, with no alternative it's still
+    # the answer.
+    assert t.soonest_proxy_for("h.example", ["only"]) == "only"

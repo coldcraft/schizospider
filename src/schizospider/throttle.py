@@ -36,6 +36,11 @@ from typing import Optional
 log = logging.getLogger("schizospider.throttle")
 
 
+# Sentinel proxy_id used when the crawler is not routing through any proxy.
+# Throttler state for direct connections lives under this key.
+DIRECT_PROXY_ID = "direct"
+
+
 @dataclass
 class _HostState:
     delay_s: float
@@ -87,6 +92,13 @@ class HostThrottle:
     Workers call ``await wait_turn(host)`` immediately before issuing a fetch,
     and ``record(host, ...)`` immediately after the fetch completes (whether
     it succeeded, errored, or timed out).
+
+    When the crawler is routing through multiple proxies, pass each fetch's
+    ``proxy_id`` so the throttler keeps independent state per
+    ``(host, proxy_id)`` bucket — the whole point of distributing across
+    multiple egress IPs is that each pair has its own rate-limit allowance.
+    Default ``proxy_id=DIRECT_PROXY_ID`` reproduces direct-connection
+    behavior with the original single-key semantics.
     """
 
     def __init__(
@@ -107,28 +119,32 @@ class HostThrottle:
         self.max_delay = float(max_delay_s)
         self.target = float(target_concurrency)
         self.max_retry_after = float(max_retry_after_s)
-        self._state: dict[str, _HostState] = {}
+        # Keyed by (host, proxy_id). proxy_id == DIRECT_PROXY_ID when no
+        # proxy is in use.
+        self._state: dict[tuple[str, str], _HostState] = {}
         self._lock = asyncio.Lock()
 
     # --- internal ---
-    def _state_for(self, host: str) -> _HostState:
-        s = self._state.get(host)
+    def _state_for(self, host: str, proxy_id: str) -> _HostState:
+        key = (host, proxy_id)
+        s = self._state.get(key)
         if s is None:
             s = _HostState(delay_s=self.min_delay)
-            self._state[host] = s
+            self._state[key] = s
         return s
 
     # --- public API ---
-    async def wait_turn(self, host: str) -> None:
-        """Block until ``host`` can accept another request start.
+    async def wait_turn(self, host: str, proxy_id: str = DIRECT_PROXY_ID) -> None:
+        """Block until ``(host, proxy_id)`` can accept another request start.
 
         Honors a hard Retry-After block as well as the current adaptive
-        per-host delay. Reserves the next slot by advancing ``next_allowed_at``
-        before returning, so two concurrent callers serialize correctly.
+        per-bucket delay. Reserves the next slot by advancing
+        ``next_allowed_at`` before returning, so two concurrent callers
+        serialize correctly within the same bucket.
         """
         while True:
             async with self._lock:
-                s = self._state_for(host)
+                s = self._state_for(host, proxy_id)
                 now = time.monotonic()
                 if s.blocked_until > now:
                     wait = s.blocked_until - now
@@ -147,11 +163,12 @@ class HostThrottle:
         self,
         host: str,
         *,
+        proxy_id: str = DIRECT_PROXY_ID,
         status: Optional[int],
         latency_ms: int,
         retry_after: Optional[str] = None,
     ) -> None:
-        """Update host state after a fetch completes.
+        """Update bucket state after a fetch completes.
 
         Called for every fetch (success, error, or timeout). Pass
         ``status=None`` to signal a network-level failure (treated as an error
@@ -159,7 +176,7 @@ class HostThrottle:
         """
         now = time.monotonic()
         latency_s = max(0.001, latency_ms / 1000.0)
-        s = self._state_for(host)
+        s = self._state_for(host, proxy_id)
         s.last_status = status
         s.samples += 1
 
@@ -176,9 +193,9 @@ class HostThrottle:
                     self.max_delay, max(s.delay_s, self.min_delay) * 2.0
                 )
                 log.info(
-                    "throttle[%s]: %s with Retry-After=%.1fs -> blocked, "
+                    "throttle[%s|%s]: %s with Retry-After=%.1fs -> blocked, "
                     "resume delay=%.2fs",
-                    host, status, wait_s, s.delay_s,
+                    host, proxy_id, status, wait_s, s.delay_s,
                 )
                 return
 
@@ -195,30 +212,63 @@ class HostThrottle:
 
         if is_throttled:
             log.info(
-                "throttle[%s]: %s without Retry-After -> delay=%.2fs",
-                host, status, s.delay_s,
+                "throttle[%s|%s]: %s without Retry-After -> delay=%.2fs",
+                host, proxy_id, status, s.delay_s,
             )
 
     # --- diagnostics ---
-    def delay_for(self, host: str) -> float:
-        """Return current per-host delay in seconds (without touching state)."""
-        s = self._state.get(host)
+    def delay_for(self, host: str, proxy_id: str = DIRECT_PROXY_ID) -> float:
+        """Return current per-bucket delay in seconds (without touching state)."""
+        s = self._state.get((host, proxy_id))
         return s.delay_s if s is not None else self.min_delay
 
-    def blocked_for(self, host: str) -> float:
-        """Return remaining hard-block time in seconds for ``host`` (0 if none)."""
-        s = self._state.get(host)
+    def blocked_for(self, host: str, proxy_id: str = DIRECT_PROXY_ID) -> float:
+        """Return remaining hard-block time in seconds for ``(host, proxy_id)`` (0 if none)."""
+        s = self._state.get((host, proxy_id))
         if s is None:
             return 0.0
         remaining = s.blocked_until - time.monotonic()
         return max(0.0, remaining)
 
-    def snapshot(self) -> dict[str, dict[str, float]]:
-        """Return a read-only view of per-host throttle state, for the TUI."""
-        out: dict[str, dict[str, float]] = {}
+    def soonest_proxy_for(
+        self, host: str, proxy_ids: list[str]
+    ) -> Optional[str]:
+        """Pick the proxy_id with the earliest available slot for ``host``.
+
+        Used by the proxy-aware crawler worker loop to choose which proxy to
+        route the next URL through. Returns the proxy_id whose bucket has the
+        lowest ``next_allowed_at`` (or ``blocked_until`` if larger). Returns
+        ``None`` if the list is empty. An unseen ``(host, proxy_id)`` pair is
+        treated as immediately available — i.e. fresh proxies get priority.
+        """
+        if not proxy_ids:
+            return None
         now = time.monotonic()
-        for host, s in self._state.items():
-            out[host] = {
+        best_id: Optional[str] = None
+        best_when = float("inf")
+        for pid in proxy_ids:
+            s = self._state.get((host, pid))
+            if s is None:
+                # Untouched bucket: available right now.
+                return pid
+            when = max(s.next_allowed_at, s.blocked_until)
+            # An already-elapsed timestamp is "now or sooner" — clamp.
+            when = max(when, now)
+            if when < best_when:
+                best_when = when
+                best_id = pid
+        return best_id
+
+    def snapshot(self) -> dict[tuple[str, str], dict[str, float]]:
+        """Return a read-only view of per-bucket throttle state, for the TUI.
+
+        Keys are ``(host, proxy_id)`` tuples; in direct mode they'll all have
+        ``proxy_id == DIRECT_PROXY_ID``.
+        """
+        out: dict[tuple[str, str], dict[str, float]] = {}
+        now = time.monotonic()
+        for key, s in self._state.items():
+            out[key] = {
                 "delay_s": s.delay_s,
                 "blocked_for_s": max(0.0, s.blocked_until - now),
                 "last_status": s.last_status,  # type: ignore[dict-item]
