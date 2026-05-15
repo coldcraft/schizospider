@@ -14,7 +14,8 @@ from schizospider.store import (
     Store,
     sha16,
 )
-from schizospider.throttle import HostThrottle
+from schizospider.proxy.health import ProxyHealth
+from schizospider.throttle import DIRECT_PROXY_ID, HostThrottle
 from schizospider.urls import host_of, same_site
 
 log = logging.getLogger("schizospider.crawler")
@@ -50,6 +51,23 @@ class Crawler:
         # Worker -> "url currently being fetched" so the TUI can show progress.
         self._worker_urls: dict[int, str] = {}
         self._worker_started_at: dict[int, float] = {}
+        # Proxy mode state. When settings.proxies is non-empty, the crawler
+        # builds one BrowserContext per proxy in run() and routes each fetch
+        # through whichever proxy the throttler picks; in direct mode the
+        # current "one ctx per worker" model is preserved unchanged.
+        self._is_proxy_mode: bool = bool(settings.proxies)
+        self._all_proxy_ids: tuple[str, ...] = tuple(
+            p.id for p in settings.proxies
+        )
+        self._proxy_by_id: dict[str, object] = {p.id: p for p in settings.proxies}
+        # Filled in by run():
+        self._worker_ctxs: dict[int, object] = {}   # direct mode: worker_id -> ctx
+        self._proxy_ctxs: dict[str, object] = {}    # proxy mode:  proxy_id -> ctx
+        self.proxy_health: Optional[ProxyHealth] = (
+            ProxyHealth(banish_threshold=settings.proxy_banish_threshold)
+            if self._is_proxy_mode
+            else None
+        )
 
     # --- stats (for TUI) ---
     def fetch_percentile_ms(self, pct: float) -> Optional[int]:
@@ -88,24 +106,48 @@ class Crawler:
     async def run(self) -> None:
         await self.store.enqueue_seed()
         async with launch_browser(self.settings) as (_, browser):
-            contexts = []
+            contexts_to_close: list = []
             try:
-                for _ in range(self.settings.concurrency):
-                    contexts.append(await new_worker_context(browser, self.settings))
-                self._worker_count = len(contexts)
+                if self._is_proxy_mode:
+                    # One BrowserContext per proxy, shared across all workers.
+                    # Playwright contexts handle concurrent pages fine, so N
+                    # workers can issue fetches against M proxy-bound contexts
+                    # at the same time.
+                    for p in self.settings.proxies:
+                        ctx = await new_worker_context(
+                            browser, self.settings, proxy=p  # type: ignore[arg-type]
+                        )
+                        self._proxy_ctxs[p.id] = ctx
+                        contexts_to_close.append(ctx)
+                    self._worker_count = self.settings.concurrency
+                    self.bus.publish(
+                        "log",
+                        f"proxy mode: {len(self._proxy_ctxs)} proxy contexts, "
+                        f"{self._worker_count} workers, "
+                        f"banish-threshold={self.settings.proxy_banish_threshold}",
+                    )
+                else:
+                    # Direct mode: one BrowserContext per worker (preserves
+                    # cookie-jar isolation between workers).
+                    for i in range(self.settings.concurrency):
+                        ctx = await new_worker_context(browser, self.settings)
+                        self._worker_ctxs[i] = ctx
+                        contexts_to_close.append(ctx)
+                    self._worker_count = len(self._worker_ctxs)
+
                 workers = [
-                    asyncio.create_task(self._worker(i, ctx))
-                    for i, ctx in enumerate(contexts)
+                    asyncio.create_task(self._worker(i))
+                    for i in range(self._worker_count)
                 ]
                 await asyncio.gather(*workers, return_exceptions=True)
             finally:
-                for ctx in contexts:
+                for ctx in contexts_to_close:
                     try:
                         await ctx.close()
                     except Exception:
                         pass
 
-    async def _worker(self, worker_id: int, ctx) -> None:
+    async def _worker(self, worker_id: int) -> None:
         log.debug("worker %d start", worker_id)
         while not self.stopping.is_set():
             await self.paused.wait()
@@ -138,12 +180,71 @@ class Crawler:
                 finally:
                     self._idle_workers -= 1
 
-            await self._process(worker_id, ctx, row)
+            await self._process(worker_id, row)
         log.debug("worker %d done", worker_id)
 
-    async def _process(self, worker_id: int, ctx, row: PageRow) -> None:
+    def _select_proxy_and_ctx(
+        self, host: str, worker_id: int
+    ) -> tuple[Optional[str], Optional[object]]:
+        """Pick the (proxy_id, BrowserContext) for the next fetch.
+
+        Direct mode: returns ``(DIRECT_PROXY_ID, self._worker_ctxs[worker_id])``
+        always — every worker has its own dedicated ctx.
+
+        Proxy mode: filters the proxy pool through ProxyHealth (drops banished
+        proxies), then asks HostThrottle to pick the proxy whose
+        ``(host, proxy)`` bucket is most-ready. Returns ``(None, None)`` if
+        every proxy has been banished — caller treats that as a stop signal.
+        """
+        if not self._is_proxy_mode:
+            return DIRECT_PROXY_ID, self._worker_ctxs[worker_id]
+        assert self.proxy_health is not None
+        available = self.proxy_health.available(self._all_proxy_ids)
+        if not available:
+            return None, None
+        proxy_id = self.throttle.soonest_proxy_for(host, available)
+        if proxy_id is None:
+            return None, None
+        return proxy_id, self._proxy_ctxs[proxy_id]
+
+    @staticmethod
+    def _proxy_at_fault(
+        status: Optional[int], had_exception: bool, error: Optional[str]
+    ) -> bool:
+        """Heuristic: did the proxy fail us, or was this the target site?
+
+        Network-level failures and proxy-specific HTTP statuses count against
+        the proxy. Target-site error codes (404, 500) and target-site timeouts
+        do not — the proxy did its job by passing the traffic through.
+        """
+        if had_exception:
+            return True
+        if status is None:
+            return True
+        if status in (407, 502, 503, 504):
+            return True
+        if error and "navigation:" in error.lower():
+            # Playwright nav timeout / aborted — usually the target, not the
+            # proxy. We don't penalize the proxy for this.
+            return False
+        return False
+
+    async def _process(self, worker_id: int, row: PageRow) -> None:
         host = host_of(row.url_canonical)
-        await self.throttle.wait_turn(host)
+        proxy_id, ctx = self._select_proxy_and_ctx(host, worker_id)
+        if proxy_id is None or ctx is None:
+            # Proxy mode with all proxies banished — fail the URL and stop.
+            await self.store.fail(
+                row.id, "no live proxies remaining (all banished)"
+            )
+            self.bus.publish(
+                "log",
+                f"ERR {row.url_canonical}: no live proxies remaining; stopping",
+            )
+            self.stop()
+            return
+
+        await self.throttle.wait_turn(host, proxy_id)
         start = time.time()
         self._worker_urls[worker_id] = row.url_canonical
         self._worker_started_at[worker_id] = start
@@ -155,7 +256,14 @@ class Crawler:
                 )
             except asyncio.TimeoutError:
                 elapsed_ms = int((time.time() - start) * 1000)
-                self.throttle.record(host, status=None, latency_ms=elapsed_ms)
+                self.throttle.record(
+                    host, proxy_id=proxy_id, status=None, latency_ms=elapsed_ms
+                )
+                if self.proxy_health is not None:
+                    self.proxy_health.record_failure(
+                        proxy_id, status=None,
+                        reason=f"hard-timeout {PAGE_HARD_TIMEOUT_S}s",
+                    )
                 await self.store.fail(
                     row.id, f"timeout: page exceeded {PAGE_HARD_TIMEOUT_S}s hard ceiling"
                 )
@@ -165,7 +273,14 @@ class Crawler:
                 return
             except Exception as e:
                 elapsed_ms = int((time.time() - start) * 1000)
-                self.throttle.record(host, status=None, latency_ms=elapsed_ms)
+                self.throttle.record(
+                    host, proxy_id=proxy_id, status=None, latency_ms=elapsed_ms
+                )
+                if self.proxy_health is not None:
+                    self.proxy_health.record_failure(
+                        proxy_id, status=None,
+                        reason=f"{type(e).__name__}: {e}",
+                    )
                 await self.store.fail(row.id, f"unexpected: {type(e).__name__}: {e}")
                 self.bus.publish("log", f"ERR {row.url_canonical}: {e}")
                 return
@@ -174,17 +289,35 @@ class Crawler:
             self._fetch_times_ms.append(elapsed_ms)
 
             # Feed the throttler regardless of error vs. success, so it learns
-            # this host's behavior on every signal it gives us.
+            # this (host, proxy)'s behavior on every signal it gives us.
             retry_after = None
             if result.headers:
                 # Playwright lowercases response header names.
                 retry_after = result.headers.get("retry-after")
             self.throttle.record(
                 host,
+                proxy_id=proxy_id,
                 status=result.http_status,
                 latency_ms=elapsed_ms,
                 retry_after=retry_after,
             )
+
+            # Feed ProxyHealth only when running in proxy mode. We
+            # classify carefully so target-site failures don't punish a
+            # proxy that did its job.
+            if self.proxy_health is not None:
+                if self._proxy_at_fault(
+                    result.http_status, had_exception=False, error=result.error
+                ):
+                    self.proxy_health.record_failure(
+                        proxy_id,
+                        status=result.http_status,
+                        reason=result.error,
+                    )
+                else:
+                    self.proxy_health.record_success(
+                        proxy_id, status=result.http_status
+                    )
 
             if result.error:
                 await self.store.fail(row.id, result.error)
@@ -212,21 +345,21 @@ class Crawler:
             else:
                 await self.store.record_links_only(row.id, result.outlinks)
 
-            # Surface throttle action in the log so the user can see we're
-            # backing off (or hard-paused).
+            # Surface throttle action and routing in the log.
             throttle_note = ""
             if result.http_status in (429, 503):
-                delay = self.throttle.delay_for(host)
-                blocked = self.throttle.blocked_for(host)
+                delay = self.throttle.delay_for(host, proxy_id=proxy_id)
+                blocked = self.throttle.blocked_for(host, proxy_id=proxy_id)
                 if blocked > 0:
-                    throttle_note = f" [throttle: host blocked {blocked:.0f}s]"
+                    throttle_note = f" [throttle: bucket blocked {blocked:.0f}s]"
                 else:
-                    throttle_note = f" [throttle: host delay={delay:.1f}s]"
+                    throttle_note = f" [throttle: bucket delay={delay:.1f}s]"
+            via = "" if proxy_id == DIRECT_PROXY_ID else f" via {proxy_id}"
 
             self.bus.publish(
                 "log",
                 f"GOT {row.url_canonical} -> {result.http_status} "
-                f"({elapsed_ms}ms, {len(result.outlinks)} links){throttle_note}",
+                f"({elapsed_ms}ms, {len(result.outlinks)} links){via}{throttle_note}",
             )
         finally:
             self._worker_urls.pop(worker_id, None)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+
+from schizospider.proxy.types import ProxyConfig
 
 # Hosts whose preview pages typically invoke a native protocol handler on the
 # OS (e.g. Discord's preview JS calls `discord://invite/...`), which Windows
@@ -57,6 +59,14 @@ class Settings:
     # Telegram / Zoom / Slack invite domains, which trigger OS protocol-handler
     # popups even when fetched from headless Chromium.
     blocked_hosts: tuple[str, ...] = DEFAULT_BLOCKED_HOSTS
+    # Proxies to route fetches through (empty = direct connection). When set,
+    # the crawler builds one BrowserContext per proxy and lets the throttler
+    # pick which proxy to use for each URL, keyed by (host, proxy). See
+    # schizospider.proxy for the verifier that produces this list.
+    proxies: tuple[ProxyConfig, ...] = ()
+    # Banish a proxy after this many consecutive failures across any hosts.
+    # Set to a large number to disable per-proxy banishment.
+    proxy_banish_threshold: int = 5
 
     def is_host_blocked(self, host: str) -> bool:
         """Return True if `host` is on the blocklist (exact or subdomain match)."""

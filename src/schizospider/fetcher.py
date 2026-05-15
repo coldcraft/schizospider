@@ -16,6 +16,7 @@ from playwright.async_api import (
 
 from schizospider.config import Settings
 from schizospider.extractor import extract_from_page
+from schizospider.proxy.types import ProxyConfig
 from schizospider.store import FetchResult
 
 log = logging.getLogger("schizospider.fetcher")
@@ -41,14 +42,39 @@ async def launch_browser(settings: Settings):
 
 
 async def new_worker_context(
-    browser: Browser, settings: Settings
+    browser: Browser, settings: Settings, *, proxy: Optional[ProxyConfig] = None
 ) -> BrowserContext:
-    ctx = await browser.new_context(
+    """Build a BrowserContext, optionally bound to a proxy.
+
+    When ``proxy`` is given, all network traffic from this context routes
+    through that proxy. Playwright's proxy schema requires "server" plus
+    optional "username"/"password"; the ProxyConfig.url already encodes
+    the scheme, so we pass it through as-is. Note that even with TLS-
+    intercepting proxies, ``ignore_https_errors=True`` is still load-bearing
+    for the small art sites schizospider targets, which often have bad certs.
+    Proxy-level integrity is enforced earlier (at verification time), not
+    here.
+    """
+    ctx_kwargs: dict = dict(
         ignore_https_errors=True,
         user_agent=settings.user_agent,
         viewport={"width": 1366, "height": 900},
         java_script_enabled=True,
     )
+    if proxy is not None:
+        proxy_arg: dict = {"server": proxy.url}
+        # Playwright wants username/password as separate keys, not in the URL.
+        # ProxyConfig.url already encodes them; strip when both are set so
+        # Playwright doesn't double-encode.
+        if proxy.username:
+            proxy_arg = {
+                "server": f"{proxy.scheme}://{proxy.host}:{proxy.port}",
+                "username": proxy.username,
+            }
+            if proxy.password:
+                proxy_arg["password"] = proxy.password
+        ctx_kwargs["proxy"] = proxy_arg
+    ctx = await browser.new_context(**ctx_kwargs)
     ctx.set_default_navigation_timeout(settings.nav_timeout_ms)
     ctx.set_default_timeout(settings.nav_timeout_ms)
 

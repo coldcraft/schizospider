@@ -222,6 +222,47 @@ def parse_text_file(path: Path | str, *, default_scheme: ProxyScheme = "http") -
 
 # --- URL parsing for round-trip / CLI input ---
 
+def load_shortlist(path: Path | str) -> list[ProxyConfig]:
+    """Load proxies from a ``--verify-proxies`` JSON output file.
+
+    Only entries with ``ok: true`` are returned, in the order they appear in
+    the file. Raises ``FileNotFoundError`` if the path doesn't exist;
+    ``ValueError`` on malformed JSON or schema; entries with bad scheme/host/
+    port are silently dropped (logged at debug).
+    """
+    import json
+
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"shortlist not found: {p}")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"shortlist {p} is not valid JSON: {e}") from e
+    entries = data.get("proxies")
+    if not isinstance(entries, list):
+        raise ValueError(
+            f"shortlist {p} missing 'proxies' array (got {type(entries).__name__})"
+        )
+    out: list[ProxyConfig] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("ok"):
+            continue
+        try:
+            cfg = ProxyConfig(
+                scheme=entry["scheme"],
+                host=entry["host"],
+                port=int(entry["port"]),
+                username=entry.get("username"),
+                password=entry.get("password"),
+            )
+        except (KeyError, TypeError, ValueError) as e:
+            log.debug("shortlist: skipping malformed entry %r (%s)", entry, e)
+            continue
+        out.append(cfg)
+    return out
+
+
 def parse_proxy_url(url: str) -> ProxyConfig:
     """Parse a single ``scheme://host:port`` URL into a ProxyConfig.
 

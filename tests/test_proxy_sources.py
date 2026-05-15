@@ -265,3 +265,115 @@ def test_parse_proxy_url_raises_on_missing_port():
 def test_parse_proxy_url_raises_on_missing_host():
     with pytest.raises(ValueError):
         parse_proxy_url("http://:8080")
+
+
+# ----- load_shortlist -----
+
+def _write_shortlist(tmp_path, entries):
+    """Helper: write a shortlist.json with the given entries list."""
+    import json
+    path = tmp_path / "shortlist.json"
+    path.write_text(
+        json.dumps({
+            "generated_at": "2026-05-15T00:00:00+00:00",
+            "control_endpoint": "https://example.invalid",
+            "input": "advanced.name",
+            "totals": {"candidates": len(entries), "verified_ok": sum(1 for e in entries if e.get("ok"))},
+            "proxies": entries,
+        }),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_load_shortlist_returns_only_ok_entries(tmp_path):
+    from schizospider.proxy.sources import load_shortlist
+
+    path = _write_shortlist(tmp_path, [
+        {"url": "http://1.1.1.1:80", "scheme": "http", "host": "1.1.1.1", "port": 80, "ok": True},
+        {"url": "http://2.2.2.2:80", "scheme": "http", "host": "2.2.2.2", "port": 80, "ok": False, "failed_at": "tcp_connect"},
+        {"url": "socks5://3.3.3.3:1080", "scheme": "socks5", "host": "3.3.3.3", "port": 1080, "ok": True},
+    ])
+    proxies = load_shortlist(path)
+    assert len(proxies) == 2
+    assert {p.host for p in proxies} == {"1.1.1.1", "3.3.3.3"}
+
+
+def test_load_shortlist_preserves_input_order(tmp_path):
+    from schizospider.proxy.sources import load_shortlist
+
+    path = _write_shortlist(tmp_path, [
+        {"scheme": "http", "host": "c.example", "port": 80, "ok": True},
+        {"scheme": "http", "host": "a.example", "port": 80, "ok": True},
+        {"scheme": "http", "host": "b.example", "port": 80, "ok": True},
+    ])
+    proxies = load_shortlist(path)
+    assert [p.host for p in proxies] == ["c.example", "a.example", "b.example"]
+
+
+def test_load_shortlist_returns_empty_when_no_ok_entries(tmp_path):
+    from schizospider.proxy.sources import load_shortlist
+
+    path = _write_shortlist(tmp_path, [
+        {"scheme": "http", "host": "x.example", "port": 80, "ok": False},
+    ])
+    assert load_shortlist(path) == []
+
+
+def test_load_shortlist_skips_malformed_ok_entries(tmp_path):
+    from schizospider.proxy.sources import load_shortlist
+
+    path = _write_shortlist(tmp_path, [
+        {"scheme": "http", "host": "good.example", "port": 80, "ok": True},
+        # missing host
+        {"scheme": "http", "port": 80, "ok": True},
+        # bad scheme
+        {"scheme": "ftp", "host": "bad.example", "port": 21, "ok": True},
+        # port out of range
+        {"scheme": "http", "host": "bad.example", "port": 999999, "ok": True},
+    ])
+    proxies = load_shortlist(path)
+    assert len(proxies) == 1
+    assert proxies[0].host == "good.example"
+
+
+def test_load_shortlist_raises_on_missing_file(tmp_path):
+    from schizospider.proxy.sources import load_shortlist
+
+    with pytest.raises(FileNotFoundError):
+        load_shortlist(tmp_path / "does-not-exist.json")
+
+
+def test_load_shortlist_raises_on_invalid_json(tmp_path):
+    from schizospider.proxy.sources import load_shortlist
+
+    path = tmp_path / "broken.json"
+    path.write_text("{ not valid json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_shortlist(path)
+
+
+def test_load_shortlist_raises_when_proxies_key_missing(tmp_path):
+    from schizospider.proxy.sources import load_shortlist
+    import json
+
+    path = tmp_path / "no_array.json"
+    path.write_text(json.dumps({"generated_at": "now"}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_shortlist(path)
+
+
+def test_load_shortlist_with_auth(tmp_path):
+    from schizospider.proxy.sources import load_shortlist
+
+    path = _write_shortlist(tmp_path, [
+        {
+            "scheme": "socks5", "host": "h", "port": 1080,
+            "username": "u", "password": "p",
+            "ok": True,
+        },
+    ])
+    proxies = load_shortlist(path)
+    assert len(proxies) == 1
+    assert proxies[0].username == "u"
+    assert proxies[0].password == "p"

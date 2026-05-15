@@ -27,6 +27,8 @@ def _make_settings(
     headless: bool,
     max_pages: int = 0,
     blocked_hosts: tuple[str, ...] = (),
+    proxies: tuple = (),
+    proxy_banish_threshold: int = 5,
 ) -> Settings:
     rid = run_id or default_run_id(seed)
     out_root = Path(out).resolve()
@@ -44,6 +46,9 @@ def _make_settings(
     )
     if blocked_hosts:
         kwargs["blocked_hosts"] = blocked_hosts
+    if proxies:
+        kwargs["proxies"] = proxies
+        kwargs["proxy_banish_threshold"] = proxy_banish_threshold
     return Settings(**kwargs)
 
 
@@ -495,6 +500,24 @@ async def _catch_orphans_standalone(run_id: str, out: str, strict_host: bool) ->
     type=int,
     help="Drop proxies whose verification round-trip exceeds this (ms).",
 )
+@click.option(
+    "--proxy-list",
+    "proxy_list",
+    default=None,
+    metavar="FILE",
+    help="Path to a JSON shortlist (produced by --verify-proxies). When set, "
+    "the crawler routes each fetch through one of the listed proxies (only "
+    "entries with ok:true are used) and keeps independent throttle state "
+    "per (host, proxy) bucket.",
+)
+@click.option(
+    "--proxy-banish-threshold",
+    default=5,
+    show_default=True,
+    type=int,
+    help="Banish a proxy from rotation after this many consecutive failures "
+    "across any hosts. Set high to disable banishment.",
+)
 @click.option("-v", "--verbose", is_flag=True)
 def main(
     seed: Optional[str],
@@ -519,6 +542,8 @@ def main(
     canary_url: Optional[str],
     verify_concurrency: int,
     verify_max_latency_ms: int,
+    proxy_list: Optional[str],
+    proxy_banish_threshold: int,
     verbose: bool,
 ) -> None:
     """schizospider — crawl weird websites, screenshot every page, produce an HTML report."""
@@ -612,6 +637,27 @@ def main(
         })
     )
 
+    # Load proxy shortlist if --proxy-list given. Empty pool is fatal — the
+    # user clearly wanted proxy mode, so silently falling back to direct
+    # would be surprising.
+    proxies_tuple: tuple = ()
+    if proxy_list:
+        from schizospider.proxy.sources import load_shortlist
+        try:
+            loaded = load_shortlist(proxy_list)
+        except (FileNotFoundError, ValueError) as e:
+            click.echo(f"error: {e}", err=True)
+            sys.exit(2)
+        if not loaded:
+            click.echo(
+                f"error: shortlist {proxy_list!r} contains no usable proxies "
+                "(no entries with ok:true)",
+                err=True,
+            )
+            sys.exit(2)
+        proxies_tuple = tuple(loaded)
+        click.echo(f"proxies: {len(proxies_tuple)} loaded from {proxy_list}")
+
     settings = _make_settings(
         seed=seed,
         run_id=run_id,
@@ -624,6 +670,8 @@ def main(
         headless=not headed,
         max_pages=max_pages,
         blocked_hosts=effective_blocked,
+        proxies=proxies_tuple,
+        proxy_banish_threshold=proxy_banish_threshold,
     )
 
     click.echo(f"seed:     {settings.seed}")
