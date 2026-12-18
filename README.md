@@ -99,10 +99,24 @@ Per-page detail (screenshot, captured DOM via sandboxed iframe, inbound/outbound
 | `--block-media` / `--no-block-media` | block | drop mp4 / webm / mov / mp3 etc. for speed |
 | `--no-tui` | off | headless, prints log lines to stdout |
 | `--headed` | off | show the Chromium window (debugging) |
+| `--block-host HOST` | — | extra host to skip (repeatable); matches the host and its subdomains |
+| `--no-default-blocklist` | off | drop the built-in blocklist of invite and meeting hosts whose preview pages invoke OS protocol handlers |
 | `--report-only ID` | — | skip crawling, just (re)build the report |
+| `--rescan-html ID` | — | re-extract links from the HTML already captured for a run, enqueue anything new, then exit |
 | `--catch-orphans ID` | — | scan sibling runs in `--out` for URLs on this run's seed domain, enqueue any new ones at depth=0, then exit |
 | `--with-orphans` | off | run `--catch-orphans` automatically at the start of a new crawl |
+| `--verify-proxies INPUT` | — | skip crawling: verify a proxy list and write a JSON shortlist (needs `--canary-url`) |
+| `--proxy-output FILE` | `proxies.json` | where `--verify-proxies` writes the shortlist |
+| `--canary-url URL` | — | the verification control endpoint (see `src/schizospider/proxy/control/README.md`) |
+| `--verify-concurrency N` | `20` | parallel verification workers |
+| `--verify-max-latency-ms MS` | `10000` | drop proxies slower than this |
+| `--proxy-list FILE` | — | route fetches through the shortlist's passing proxies |
+| `--proxy-banish-threshold N` | `5` | drop a proxy after this many consecutive failures |
 | `-v` / `--verbose` | off | DEBUG-level logging |
+
+### Pacing
+
+`--politeness-ms` is a floor, not a fixed rate. After each fetch the per-host gap moves halfway toward the observed latency (the update rule from Scrapy's AutoThrottle). It never shrinks after an error, doubles on a 429 or 503, and stays between the floor and 30 seconds. A `Retry-After` header pauses the host for that long, capped at 300 seconds.
 
 ### Catching orphans across runs
 
@@ -122,6 +136,19 @@ schizospider --seed https://siteB.com/ --run-id siteB-run --with-orphans
 ```
 
 Discovery is read-only against sibling runs (opened with SQLite's `mode=ro` URI) and idempotent — re-running yields zero new candidates once everything's been imported.
+
+### Proxy mode
+
+The crawler can spread fetches across a pool of proxies. Verify the pool first, then crawl with the shortlist:
+
+```bash
+schizospider --verify-proxies proxies.txt --canary-url https://<your-worker>/
+schizospider --seed https://example.com/ --proxy-list proxies.json
+```
+
+The input is one proxy per line, `scheme://host:port` or bare `host:port`. Each proxy must pass, in order: a TCP connect, an HTTPS request to the control endpoint, an egress address that differs from your own, TLS with full certificate validation, a canary body whose SHA-256 matches, and the latency cap. The control endpoint is a small stateless Cloudflare Worker you deploy yourself; see `src/schizospider/proxy/control/README.md`.
+
+In a crawl only entries that passed are used. Throttle state is kept per host and proxy pair. A fetch that fails because of the proxy (a network error, or a 407, 502, 503 or 504) is retried through a different proxy, up to 3 attempts; failures that belong to the target site are not retried.
 
 ## Architecture
 
@@ -174,7 +201,7 @@ Default to the sandboxed copy unless you really want to see the original behavio
 
 ```bash
 pip install -e ".[dev]"
-pytest        # 18 unit tests covering urls, extractor, store
+pytest        # unit tests: urls, extractor, store, throttle, orphans, proxy
 ruff check .
 ```
 
